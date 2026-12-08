@@ -40,7 +40,8 @@
 //   --since=UNIX_TS           Only events with block_timestamp >= UNIX_TS.
 //   --max-events=N            Stop after scanning N events.
 //   --verbose                 Per-event log lines.
-//   --settlements-only        Only the v2 offer / signed bulk-listing repair.
+//   --settlements-only        Only signed offer and listing settlements.
+//   --single-listings-only    Only signed OMB listings with redirected fees.
 
 const path = require('node:path');
 const Database = require('better-sqlite3');
@@ -77,23 +78,32 @@ function parseArgs(argv) {
     maxEvents: null,
     verbose: false,
     settlementsOnly: false,
+    singleListingsOnly: false,
   };
   for (const a of argv) {
     if (a === '--dry-run') out.dryRun = true;
     else if (a === '--verbose') out.verbose = true;
     else if (a === '--settlements-only') out.settlementsOnly = true;
+    else if (a === '--single-listings-only') out.singleListingsOnly = true;
     else if (a.startsWith('--inscription-number=')) {
-      out.inscriptionNumber = parseInt(a.slice('--inscription-number='.length), 10);
+      out.inscriptionNumber = numericArg(a);
     } else if (a.startsWith('--since=')) {
-      out.since = parseInt(a.slice('--since='.length), 10);
+      out.since = numericArg(a);
     } else if (a.startsWith('--max-events=')) {
-      out.maxEvents = parseInt(a.slice('--max-events='.length), 10);
+      out.maxEvents = numericArg(a);
     } else {
       console.error(`[ord-net-fp] unknown arg: ${a}`);
       process.exit(1);
     }
   }
   return out;
+}
+
+function numericArg(arg) {
+  const value = arg.slice(arg.indexOf('=') + 1);
+  if (/^\d+$/.test(value) && Number.isSafeInteger(Number(value))) return Number(value);
+  console.error(`[ord-net-fp] invalid numeric argument: ${arg}`);
+  process.exit(1);
 }
 
 if (!RPC_URL) {
@@ -209,9 +219,9 @@ async function main() {
   }
   const limit = ARGS.maxEvents != null ? `LIMIT ${ARGS.maxEvents}` : '';
   const sql = `
-    SELECT id, inscription_id, inscription_number, event_type, marketplace,
-           sale_price_sats, old_owner, new_owner, new_satpoint, txid, block_timestamp, raw_json
-      FROM events
+    SELECT e.*, EXISTS(SELECT 1 FROM events sibling
+                      WHERE sibling.txid = e.txid AND sibling.id != e.id) AS is_bulk
+      FROM events e
      WHERE ${conds.join(' AND ')}
      ORDER BY block_timestamp DESC
      ${limit}
@@ -219,27 +229,13 @@ async function main() {
   const events = db.prepare(sql).all(params);
   console.log(`[ord-net-fp] candidates: ${events.length}`);
 
-  const bulkTxids = new Set(
-    db
-      .prepare(
-        `SELECT txid FROM events
-          WHERE ${conds.join(' AND ')}
-          GROUP BY txid HAVING COUNT(*) > 1`
-      )
-      .all(params)
-      .map(r => r.txid)
-  );
-  if (bulkTxids.size > 0) {
-    console.log(`[ord-net-fp] bulk-buy txids (multi-inscription): ${bulkTxids.size}`);
-  }
-
   const upgradeTransferred = db.prepare(`
     UPDATE events
        SET event_type      = 'sold',
            marketplace     = 'ord-net',
            sale_price_sats = @sale_price_sats,
            raw_json        = json_set(COALESCE(raw_json, '{}'), '$.ord_net_fp', json(@meta))
-     WHERE id = @id AND event_type = 'transferred'
+     WHERE id = @id AND event_type = 'transferred' AND marketplace IS NULL
   `);
   const tagSold = db.prepare(`
     UPDATE events
@@ -272,19 +268,22 @@ async function main() {
       let tx;
       try {
         tx = await rpc('getrawtransaction', [ev.txid, 2]);
+        if (!tx?.vin?.length || !tx?.vout?.length) throw new Error('missing transaction data');
       } catch (e) {
         rpcFails++;
         if (ARGS.verbose) console.warn(`[ord-net-fp] rpc fail tx=${ev.txid}: ${e.message}`);
         continue;
       }
       const settlement = detectOrdNetSettlement(tx, ev);
+      const singleListing = settlement?.shape === 'single-listing-omb-fees';
+      if (ARGS.singleListingsOnly && !singleListing) continue;
       if (ARGS.settlementsOnly && !settlement) continue;
       const match = settlement ?? detectOrdNet(tx);
       if (!match) continue;
       matched++;
       let priceSats = settlement ? settlement.priceSats : extractPriceSats(tx, match);
-      const isBulk = bulkTxids.has(ev.txid);
-      if (isBulk && !settlement) priceSats = null;
+      const isBulk = ev.is_bulk === 1;
+      if (isBulk && (!settlement || singleListing)) priceSats = null;
       // Legacy cooperative shape without payment: refuse to tag. The new
       // executed bulk-listing proof can establish a sale without its gross
       // price. Preserve the original safeguard for legacy matches. We do
@@ -301,7 +300,7 @@ async function main() {
       }
       const meta = JSON.stringify({
         source: 'onchain-ord-net-fp',
-        detector_version: 2,
+        detector_version: singleListing ? 3 : 2,
         shape: match.shape,
         fee_vout_idx: match.feeVoutIdx,
         extracted_price_sats: priceSats,
@@ -315,19 +314,20 @@ async function main() {
           );
         }
         if (!ARGS.dryRun) {
-          db.transaction(() => {
+          const changed = db.transaction(() => {
             const r = upgradeTransferred.run({
               id: ev.id,
               sale_price_sats: priceSats,
               meta,
             });
-            if (r.changes > 0) {
-              unbumpOnUpgrade.run({
-                inscription_number: ev.inscription_number,
-                sale_price_sats: priceSats ?? 0,
-              });
-            }
+            if (r.changes === 0) return false;
+            unbumpOnUpgrade.run({
+              inscription_number: ev.inscription_number,
+              sale_price_sats: priceSats ?? 0,
+            });
+            return true;
           })();
+          if (!changed) continue;
         }
         upgraded++;
         if (ARGS.verbose)
@@ -345,7 +345,7 @@ async function main() {
             );
           }
         }
-        if (!ARGS.dryRun) tagSold.run({ id: ev.id, meta });
+        if (!ARGS.dryRun && tagSold.run({ id: ev.id, meta }).changes === 0) continue;
         tagged++;
         if (ARGS.verbose)
           console.log(`[ord-net-fp] TAG insc=${ev.inscription_number} tx=${ev.txid.slice(0, 12)}`);

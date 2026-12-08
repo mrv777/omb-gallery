@@ -1,42 +1,39 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { createServer, type Server } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import fixtures from './chain-fixtures/ordnet-settlements.json';
+import singleListings from './chain-fixtures/ordnet-single-listings.json';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'ordnet-repair-'));
 const dbPath = path.join(dir, 'test.db');
-let server: Server;
-let rpcUrl: string;
+const rpcMockPath = path.join(dir, 'rpc-mock.mjs');
 let failRpc = false;
-const txs: Record<string, unknown> = fixtures.txs;
+const txs: Record<string, unknown> = { ...fixtures.txs, ...singleListings.txs };
 
-beforeAll(async () => {
-  server = createServer(async (req, res) => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
-    const call = JSON.parse(raw);
-    const result =
-      call.method === 'getblockchaininfo' ? { blocks: 966795, chain: 'main' } : txs[call.params[0]];
-    res.setHeader('content-type', 'application/json');
-    res.end(
-      JSON.stringify(
-        failRpc && call.method === 'getrawtransaction'
-          ? { error: { message: 'unavailable' } }
-          : { result }
-      )
-    );
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('No RPC listener');
-  rpcUrl = `http://127.0.0.1:${address.port}`;
+beforeAll(() => {
+  // Exercise the actual CLI in a child process without opening a listening port.
+  writeFileSync(
+    rpcMockPath,
+    `
+    const txs = ${JSON.stringify(txs)};
+    globalThis.fetch = async (url, init) => {
+      if (url !== 'http://bitcoind.invalid/' || init.method !== 'POST')
+        throw new Error('unexpected network request');
+      const call = JSON.parse(init.body);
+      if (call.method === 'getblockchaininfo')
+        return Response.json({ result: { blocks: 979322, chain: 'main' } });
+      if (call.method !== 'getrawtransaction' || call.params[1] !== 2)
+        throw new Error('unexpected RPC method');
+      if (process.env.ORDNET_TEST_FAIL_RPC === '1')
+        return Response.json({ error: { message: 'unavailable' } });
+      return Response.json({ result: txs[call.params[0]] });
+    };`
+  );
 });
-afterAll(async () => {
-  await new Promise<void>(resolve => server.close(() => resolve()));
+afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -44,9 +41,20 @@ function run(...args: string[]) {
   return new Promise<{ code: number | null; output: string }>((resolve, reject) => {
     const child = spawn(
       process.execPath,
-      ['scripts/backfill-ord-net-fingerprint.js', '--settlements-only', ...args],
+      [
+        '--import',
+        rpcMockPath,
+        'scripts/backfill-ord-net-fingerprint.js',
+        '--settlements-only',
+        ...args,
+      ],
       {
-        env: { ...process.env, OMB_DB_PATH: dbPath, BITCOIN_RPC_URL: rpcUrl },
+        env: {
+          ...process.env,
+          OMB_DB_PATH: dbPath,
+          BITCOIN_RPC_URL: 'http://bitcoind.invalid',
+          ORDNET_TEST_FAIL_RPC: failRpc ? '1' : '0',
+        },
       }
     );
     let output = '';
@@ -115,5 +123,34 @@ it('dry-runs, repairs, and reruns idempotently without changing the notification
   expect(repeated.code, repeated.output).toBe(0);
   expect(repeated.output).toContain('upgraded=0');
   expect(db.prepare('SELECT * FROM events').all()).toEqual(after);
+
+  const newEvents = [...singleListings.sales, singleListings.legacy];
+  const insert = db.prepare(`INSERT INTO events VALUES (@id,@inscription_id,@inscription_number,
+    'transferred',NULL,NULL,@old_owner,@new_owner,@new_satpoint,@txid,@block_timestamp,'{"source":"ord"}')`);
+  for (const event of newEvents) {
+    insert.run(event);
+    db.prepare(
+      `INSERT INTO inscriptions(inscription_number) VALUES (?)
+      ON CONFLICT(inscription_number) DO UPDATE SET transfer_count = transfer_count + 1`
+    ).run(event.inscription_number);
+  }
+  const args = ['--single-listings-only', '--since=1796623200'];
+  const preview = await run(...args, '--dry-run');
+  expect(preview.code, preview.output).toBe(0);
+  expect(preview.output).toContain('upgraded=5');
+  expect(db.prepare('SELECT COUNT(*) FROM events WHERE marketplace IS NULL').pluck().get()).toBe(6);
+
+  const repaired = await run(...args);
+  expect(repaired.code, repaired.output).toBe(0);
+  expect(repaired.output).toContain('upgraded=5');
+  expect(
+    db.prepare('SELECT sale_price_sats FROM events WHERE id >= 83597 ORDER BY id').pluck().all()
+  ).toEqual(singleListings.sales.map(event => event.priceSats));
+  expect(db.prepare('SELECT event_type FROM events WHERE id = 83520').pluck().get()).toBe(
+    'transferred'
+  );
+  expect(db.prepare('SELECT * FROM notify_pending').all()).toEqual([{ event_id: 12345 }]);
+  expect((await run(...args, '--dry-run')).output).toContain('upgraded=0');
+  expect((await run('--single-listings-only', '--since=typo')).code).toBe(1);
   db.close();
 });

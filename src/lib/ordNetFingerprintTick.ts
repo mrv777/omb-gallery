@@ -7,16 +7,40 @@ import { log } from './log';
 import { detectOrdNetSettlement } from '../../scripts/lib/ord-net-settlement';
 
 const PER_TICK_LIMIT = 200;
+const REPAIR_PER_TICK_LIMIT = 50;
 const RPC_CONCURRENCY = 8;
+// Start before the last verified sale with the old fee layout on Dec. 7.
+const REPAIR_SINCE = Date.parse('2026-12-07T00:00:00-06:00') / 1000;
 
 const STREAM = 'ord_net_fp';
 const COLLECTION = 'omb';
+const SPLIT_FEE_SHAPE = 'single-listing-omb-fees';
+
+type Cursor = { live: number; repair: { after: number; through: number } | null };
+
+type Candidate = {
+  id: number;
+  txid: string;
+  old_owner: string | null;
+  new_owner: string | null;
+  new_satpoint: string | null;
+  inscription_number: number;
+};
+
+type Probe = {
+  cand: Candidate;
+  historical: boolean;
+  rpcFail?: true;
+  sale?: { priceSats: number | null; shape: string };
+};
 
 type TickResult = {
   mode: 'ord-net-fp';
   scanned: number;
+  repair_scanned: number;
   matched: number;
   upgraded: number;
+  repaired: number;
   rpc_failures: number;
   cursor_advanced: boolean;
   duration_ms: number;
@@ -24,23 +48,25 @@ type TickResult = {
   error?: string;
 };
 
-/**
- * Live ord.net sale detector. Sibling of `runMagicEdenFingerprintTick` —
- * walks `transferred` events the ord poll has just written and applies the
- * §2.11/§2.11.1 fingerprints from ONCHAIN_TAGGING.md. On match the row is upgraded in
- * place to `sold` with `marketplace='ord-net'`.
- *
- * On first run after deploy, cursor is bootstrapped to the current
- * MAX(events.id) so we don't replay the entire backlog. The historical
- * sweep is the `scripts/backfill-ord-net-fingerprint.js` job.
- */
+// Keep each cursor behind its first failed probe. Later successful writes are
+// safe to keep because the next scan only selects unclassified transfers.
+function probedThrough(probes: Probe[], previous: number, through: number, limit: number): number {
+  const firstFailure = probes.findIndex(probe => probe.rpcFail);
+  if (firstFailure >= 0) return probes[firstFailure - 1]?.cand.id ?? previous;
+  return probes.length < limit ? through : probes[probes.length - 1].cand.id;
+}
+
+/** Live sales and the one-time Dec. 2026 repair share the signed matcher.
+ * The repair scans behind the existing live cursor, with its own progress. */
 export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise<TickResult> {
   const startedAt = Date.now();
   const result: TickResult = {
     mode: 'ord-net-fp',
     scanned: 0,
+    repair_scanned: 0,
     matched: 0,
     upgraded: 0,
+    repaired: 0,
     rpc_failures: 0,
     cursor_advanced: false,
     duration_ms: 0,
@@ -52,239 +78,227 @@ export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise
 
   const db = getDb();
   const stmts = getStmts();
-
-  const stateRow = db
-    .prepare(`SELECT last_cursor FROM poll_state WHERE stream = ? AND collection_slug = ?`)
-    .get(STREAM, COLLECTION) as { last_cursor: string | null } | undefined;
-
-  let cursor: number;
+  const readState = db.prepare(
+    `SELECT last_cursor FROM poll_state WHERE stream = ? AND collection_slug = ?`
+  );
+  const stateRow = readState.get(STREAM, COLLECTION) as { last_cursor: string | null } | undefined;
   if (!stateRow) {
-    log.warn('poll/ord-net-fp', 'poll_state row missing — aborting', { stream: STREAM });
+    log.warn('poll/ord-net-fp', 'poll_state row missing', { stream: STREAM });
     return { ...result, error: 'poll-state-row-missing', duration_ms: Date.now() - startedAt };
   }
-  if (stateRow.last_cursor == null) {
-    const max = db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM events`).get() as {
-      m: number;
-    };
-    cursor = Math.max(0, max.m);
-    db.prepare(
-      `UPDATE poll_state
-          SET last_cursor = @c, last_run_at = unixepoch(), last_status = 'bootstrapped'
-        WHERE stream = @s AND collection_slug = @col`
-    ).run({ c: String(cursor), s: STREAM, col: COLLECTION });
-    log.warn('poll/ord-net-fp', 'cursor bootstrapped — historical sweep REQUIRED', {
-      cursor,
-      action: 'run scripts/backfill-ord-net-fingerprint.js once on this DB',
-      docs: 'DEPLOYMENT.md → Post-deploy checklist',
-    });
-    return {
-      ...result,
-      cursor_advanced: true,
-      duration_ms: Date.now() - startedAt,
-    };
-  }
-  cursor = parseInt(stateRow.last_cursor, 10);
-  if (!Number.isFinite(cursor)) cursor = 0;
 
-  const candidates = db
-    .prepare(
-      `SELECT id, txid, old_owner, new_owner, new_satpoint, inscription_number
-         FROM events
-        WHERE id > @cursor
-          AND event_type = 'transferred'
-          AND marketplace IS NULL
-        ORDER BY id ASC
-        LIMIT @lim`
-    )
-    .all({ cursor, lim: PER_TICK_LIMIT }) as Array<{
-    id: number;
-    txid: string;
-    old_owner: string | null;
-    new_owner: string | null;
-    new_satpoint: string | null;
-    inscription_number: number;
-  }>;
-
-  if (candidates.length === 0) {
-    const max = db.prepare(`SELECT COALESCE(MAX(id), @c) AS m FROM events`).get({ c: cursor }) as {
-      m: number;
-    };
-    // Stamp last_run_at even when the cursor doesn't move — see the sibling
-    // note in magisatFingerprintTick.ts. A quiet collection is not a dead
-    // poller, but gating the stamp on new events made /health say otherwise.
-    const advanced = max.m > cursor;
-    db.prepare(
-      `UPDATE poll_state
-          SET last_cursor = @c, last_run_at = unixepoch(), last_status = 'idle',
-              last_event_count = 0
-        WHERE stream = @s AND collection_slug = @col`
-    ).run({ c: String(advanced ? max.m : cursor), s: STREAM, col: COLLECTION });
-    result.cursor_advanced = advanced;
-    result.duration_ms = Date.now() - startedAt;
-    return result;
-  }
-
-  // Bulk-buy safety net — same rationale as the ME sibling: if the rows of
-  // a multi-inscription tx split across multiple ticks, null the price.
-  const bulkTxids = (() => {
-    if (candidates.length === 0) return new Set<string>();
-    const placeholders = candidates.map(() => '?').join(',');
-    const rows = db
-      .prepare(
-        `SELECT txid FROM events
-          WHERE txid IN (${placeholders})
-          GROUP BY txid HAVING COUNT(*) > 1`
-      )
-      .all(candidates.map(c => c.txid)) as Array<{ txid: string }>;
-    return new Set(rows.map(r => r.txid));
-  })();
-
-  type Probe = {
-    cand: (typeof candidates)[number];
-    marketplace: 'ord-net' | null;
-    salePriceSats: number | null;
-    rpcFail: boolean;
-    shape?: string;
+  const { m: maxId } = db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM events`).get() as {
+    m: number;
   };
+  const previous = stateRow.last_cursor;
+  let cursor: Cursor;
+  if (previous == null) {
+    cursor = { live: maxId, repair: null };
+  } else {
+    // Preserve the leading numeric ID so the previous release's parseInt
+    // still reads the live cursor if this deployment needs to roll back.
+    const separator = previous.indexOf(':');
+    const live = Number.parseInt(previous, 10);
+    if (!Number.isSafeInteger(live) || live < 0) throw new Error('invalid ord.net poll cursor');
+    cursor = {
+      live,
+      repair:
+        separator === -1 ? { after: 0, through: live } : JSON.parse(previous.slice(separator + 1)),
+    };
+  }
+
+  const selectLive = db.prepare(
+    `SELECT id, txid, old_owner, new_owner, new_satpoint, inscription_number
+       FROM events
+      WHERE id > ? AND id <= ? AND event_type = 'transferred' AND marketplace IS NULL
+      ORDER BY id ASC LIMIT ?`
+  );
+  const liveThrough = Math.max(maxId, cursor.live);
+  const live = selectLive.all(cursor.live, liveThrough, PER_TICK_LIMIT) as Candidate[];
+  const repair = cursor.repair;
+  const history = repair
+    ? (db
+        .prepare(
+          `SELECT e.id, e.txid, e.old_owner, e.new_owner, e.new_satpoint, e.inscription_number
+             FROM events e JOIN inscriptions i USING (inscription_number)
+            WHERE e.id > ? AND e.id <= ? AND e.block_timestamp >= ? AND i.collection_slug = ?
+              AND e.event_type = 'transferred' AND e.marketplace IS NULL
+            ORDER BY e.id ASC LIMIT ?`
+        )
+        .all(
+          repair.after,
+          repair.through,
+          REPAIR_SINCE,
+          COLLECTION,
+          REPAIR_PER_TICK_LIMIT
+        ) as Candidate[])
+    : [];
+  const candidates = [...live, ...history];
+  result.scanned = live.length;
+  result.repair_scanned = history.length;
+
+  // Include already classified siblings and rows outside this batch. Fills
+  // with multiple tracked inscriptions must not multiply the basket price.
+  const bulkTxids = new Set(
+    candidates.length === 0
+      ? []
+      : (
+          db
+            .prepare(
+              `SELECT txid FROM events WHERE txid IN (${candidates.map(() => '?').join(',')})
+               GROUP BY txid HAVING COUNT(*) > 1`
+            )
+            .all(...candidates.map(cand => cand.txid)) as Array<{ txid: string }>
+        ).map(row => row.txid)
+  );
+
+  // A tx can appear on several event rows. Reuse its RPC result within the tick.
+  const transactions = new Map<string, ReturnType<typeof getRawTransaction>>();
   const probes: Probe[] = [];
   let next = 0;
   async function worker(): Promise<void> {
     while (next < candidates.length) {
-      const idx = next++;
-      const c = candidates[idx];
+      const index = next++;
+      const cand = candidates[index];
+      const historical = index >= live.length;
+      const probe: Probe = { cand, historical };
+      probes[index] = probe;
       let tx;
       try {
-        tx = await getRawTransaction(c.txid);
+        let request = transactions.get(cand.txid);
+        if (!request) {
+          request = getRawTransaction(cand.txid);
+          transactions.set(cand.txid, request);
+        }
+        tx = await request;
+        if (!tx?.vin?.length || !tx?.vout?.length) throw new Error('missing transaction data');
       } catch (e) {
-        probes[idx] = { cand: c, marketplace: null, salePriceSats: null, rpcFail: true };
+        probe.rpcFail = true;
         log.warn('poll/ord-net-fp', 'rpc failed', {
-          inscription_number: c.inscription_number,
-          txid: c.txid,
+          inscription_number: cand.inscription_number,
+          txid: cand.txid,
           error: e instanceof Error ? e.message : String(e),
         });
         continue;
       }
-      const settlement = detectOrdNetSettlement(tx, c);
-      if (settlement) {
-        probes[idx] = {
-          cand: c,
-          marketplace: 'ord-net',
-          salePriceSats: settlement.priceSats,
+      const settlement = detectOrdNetSettlement(tx, cand);
+      const isBulk = bulkTxids.has(cand.txid);
+      if (settlement && (!historical || settlement.shape === SPLIT_FEE_SHAPE)) {
+        probe.sale = {
           shape: settlement.shape,
-          rpcFail: false,
+          priceSats: isBulk && settlement.shape === SPLIT_FEE_SHAPE ? null : settlement.priceSats,
         };
-        continue;
+      } else if (!historical && cand.old_owner && !isBulk) {
+        const match = detectMarketplace(tx);
+        if (match?.marketplace !== 'ord-net') continue;
+        const priceSats = extractSalePriceSats(tx, match, cand.old_owner);
+        if (priceSats != null) probe.sale = { shape: 'cooperative', priceSats };
       }
-      const match = detectMarketplace(tx);
-      if (!match || match.marketplace !== 'ord-net') {
-        probes[idx] = { cand: c, marketplace: null, salePriceSats: null, rpcFail: false };
-        continue;
-      }
-      let price = c.old_owner ? extractSalePriceSats(tx, match, c.old_owner) : null;
-      if (bulkTxids.has(c.txid)) price = null;
-      // Cooperative shape with no extractable seller payment: refuse to
-      // tag (mirrors ME §6.5 / §7.7 — the no-payment delivery-leg case).
-      // ord.net is cooperative-only, so this gate is the price floor.
-      if (price == null) {
-        probes[idx] = { cand: c, marketplace: null, salePriceSats: null, rpcFail: false };
-        continue;
-      }
-      probes[idx] = {
-        cand: c,
-        marketplace: match.marketplace,
-        salePriceSats: price,
-        rpcFail: false,
-      };
     }
   }
-  await Promise.all(Array.from({ length: RPC_CONCURRENCY }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(candidates.length, RPC_CONCURRENCY) }, worker));
 
-  result.scanned = candidates.length;
-  for (const p of probes) {
-    if (!p) continue;
-    if (p.rpcFail) {
-      result.rpc_failures++;
-    } else if (p.marketplace === 'ord-net') {
-      result.matched++;
-    }
-  }
+  result.rpc_failures = probes.filter(probe => probe.rpcFail).length;
+  result.matched = probes.filter(probe => probe.sale).length;
+  const nextLive = probedThrough(
+    probes.slice(0, live.length),
+    cursor.live,
+    liveThrough,
+    PER_TICK_LIMIT
+  );
+  const nextRepair = repair
+    ? probedThrough(probes.slice(live.length), repair.after, repair.through, REPAIR_PER_TICK_LIMIT)
+    : null;
+  const nextCursor: Cursor = {
+    live: nextLive,
+    repair:
+      repair && nextRepair != null && nextRepair < repair.through
+        ? { after: nextRepair, through: repair.through }
+        : null,
+  };
 
-  const upgrades = probes.filter(p => p && p.marketplace === 'ord-net');
-  if (upgrades.length > 0) {
+  const apply = db.transaction(() => {
+    // Another poll may have committed while RPCs were in flight. Protect
+    // both cursors and the historical/live notification distinction.
+    const current = readState.get(STREAM, COLLECTION) as typeof stateRow | undefined;
+    if (!current || current.last_cursor !== previous) return false;
     const annotateRawJson = db.prepare(
-      `UPDATE events
-          SET raw_json = json_set(COALESCE(raw_json, '{}'), '$.ord_net_fp', json(@meta))
-        WHERE id = @id`
+      `UPDATE events SET raw_json = json_set(COALESCE(raw_json, '{}'), '$.ord_net_fp', json(?))
+        WHERE id = ?`
     );
-    const apply = db.transaction(() => {
-      for (const p of upgrades) {
-        const meta = JSON.stringify({
+    const dropDelivery = db.prepare(`DELETE FROM notify_deliveries WHERE event_id = ?`);
+    const dropPending = db.prepare(`DELETE FROM notify_pending WHERE event_id = ?`);
+    for (const { cand, sale, historical } of probes) {
+      if (!sale) continue;
+      const { changes } = stmts.upgradeEventToSoldById.run({
+        id: cand.id,
+        marketplace: 'ord-net',
+        sale_price_sats: sale.priceSats,
+        raw_json: null,
+      });
+      if (changes === 0) continue;
+      annotateRawJson.run(
+        JSON.stringify({
           source: 'onchain-ord-net-fp',
-          detector_version: 2,
-          shape: p.shape ?? 'cooperative',
-          extracted_price_sats: p.salePriceSats,
+          detector_version: sale.shape === SPLIT_FEE_SHAPE ? 3 : 2,
+          shape: sale.shape,
+          extracted_price_sats: sale.priceSats,
           matched_at: Math.floor(Date.now() / 1000),
-        });
-        const r = stmts.upgradeEventToSoldById.run({
-          id: p.cand.id,
-          marketplace: 'ord-net',
-          sale_price_sats: p.salePriceSats,
-          raw_json: null,
-        });
-        if (r.changes > 0) {
-          annotateRawJson.run({ id: p.cand.id, meta });
-          result.upgraded++;
-          stmts.unbumpTransferOnUpgrade.run({
-            inscription_number: p.cand.inscription_number,
-            sale_price_sats: p.salePriceSats ?? 0,
-          });
-          if (opts.live) stmts.enqueueNotify.run(p.cand.id);
+        }),
+        cand.id
+      );
+      stmts.unbumpTransferOnUpgrade.run({
+        inscription_number: cand.inscription_number,
+        sale_price_sats: sale.priceSats ?? 0,
+      });
+      if (historical) {
+        result.repaired++;
+        // An old queued transfer must not turn into a replayed sale alert.
+        dropDelivery.run(cand.id);
+        dropPending.run(cand.id);
+      } else {
+        result.upgraded++;
+        if (opts.live) {
+          // Receipts on a still-transferred row are for the transfer alert.
+          dropDelivery.run(cand.id);
+          stmts.enqueueNotify.run(cand.id);
         }
       }
-    });
-    apply();
-  }
-
-  // Advance cursor only past the contiguous prefix of successfully probed
-  // rows. See magisatFingerprintTick.ts for the rationale.
-  const firstFailIdx = probes.findIndex(p => p && p.rpcFail);
-  const advanceToIdx = firstFailIdx === -1 ? candidates.length - 1 : firstFailIdx - 1;
-  if (advanceToIdx >= 0) {
-    const c = candidates[advanceToIdx].id;
+    }
+    const status = result.rpc_failures
+      ? 'rpc-fail-hold'
+      : previous == null
+        ? 'bootstrapped'
+        : result.upgraded || result.repaired
+          ? 'ok:upgrades'
+          : 'idle';
     db.prepare(
-      `UPDATE poll_state
-          SET last_cursor       = @c,
-              last_run_at       = unixepoch(),
-              last_status       = @status,
-              last_event_count  = @upgraded
-        WHERE stream = @s AND collection_slug = @col`
-    ).run({
-      c: String(c),
-      status: result.upgraded > 0 ? 'upgrades' : 'idle',
-      upgraded: result.upgraded,
-      s: STREAM,
-      col: COLLECTION,
-    });
-    result.cursor_advanced = true;
-  } else {
-    db.prepare(
-      `UPDATE poll_state
-          SET last_run_at      = unixepoch(),
-              last_status      = 'rpc-fail-hold'
-        WHERE stream = @s AND collection_slug = @col`
-    ).run({ s: STREAM, col: COLLECTION });
-  }
-  const newCursor = advanceToIdx >= 0 ? candidates[advanceToIdx].id : cursor;
+      `UPDATE poll_state SET last_cursor = ?, last_run_at = unixepoch(), last_status = ?,
+              last_event_count = ? WHERE stream = ? AND collection_slug = ?`
+    ).run(
+      `${nextCursor.live}:${JSON.stringify(nextCursor.repair)}`,
+      status,
+      result.upgraded + result.repaired,
+      STREAM,
+      COLLECTION
+    );
+    return true;
+  });
+  const applied = apply.immediate();
   result.duration_ms = Date.now() - startedAt;
-
-  if (result.upgraded > 0 || result.rpc_failures > 0) {
+  if (!applied) return { ...result, skipped: 'concurrent' };
+  result.cursor_advanced = previous == null || nextLive > cursor.live;
+  if (previous == null) {
+    log.warn('poll/ord-net-fp', 'cursor bootstrapped', {
+      cursor: nextLive,
+      action: 'run scripts/backfill-ord-net-fingerprint.js for existing history',
+    });
+  }
+  if (result.upgraded || result.repaired || result.rpc_failures || history.length > 0) {
     log.info('poll/ord-net-fp', 'tick complete', {
-      scanned: result.scanned,
-      matched: result.matched,
-      upgraded: result.upgraded,
-      rpc_failures: result.rpc_failures,
-      cursor: newCursor,
-      duration_ms: result.duration_ms,
+      ...result,
+      cursor: nextLive,
+      repair_pending: nextCursor.repair != null,
     });
   }
   return result;

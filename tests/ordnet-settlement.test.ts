@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { detectOrdNetSettlement } from '../scripts/lib/ord-net-settlement';
-import { detectMarketplace, type FingerprintTx } from '../src/lib/marketplaceFingerprint';
+import {
+  detectMarketplace,
+  extractSalePriceSats,
+  type FingerprintTx,
+} from '../src/lib/marketplaceFingerprint';
 import fixtures from './chain-fixtures/ordnet-settlements.json';
+import singleListings from './chain-fixtures/ordnet-single-listings.json';
 
 const txs: Record<string, FingerprintTx> = fixtures.txs;
+const singleTxs: Record<string, FingerprintTx> = singleListings.txs;
 const offer = fixtures.offers[0];
 const bulk = fixtures.bulk[0];
 
@@ -132,5 +138,94 @@ describe('ord.net executed settlement fingerprints', () => {
         })
       ).toBeNull();
     }
+  });
+});
+
+describe('ord.net single-listing OMB fee redirection', () => {
+  it.each(singleListings.sales)('recovers the exact gross price of event $id', event => {
+    const tx = singleTxs[event.txid];
+    const oldMatch = detectMarketplace(tx);
+    expect(oldMatch).toMatchObject({ marketplace: 'ord-net', feeVoutIdx: 0 });
+    expect(extractSalePriceSats(tx, oldMatch!, event.old_owner)).toBeNull();
+    expect(detectOrdNetSettlement(tx, event)).toEqual({
+      shape: 'single-listing-omb-fees',
+      priceSats: event.priceSats,
+      inputIndex: 2,
+      outputIndex: 1,
+    });
+  });
+
+  it('retains the legacy payout extraction when ORD.NET received the taker fee', () => {
+    const event = singleListings.legacy;
+    const tx = singleTxs[event.txid];
+    expect(detectOrdNetSettlement(tx, event)).toBeNull();
+    const oldMatch = detectMarketplace(tx);
+    expect(oldMatch).toMatchObject({ marketplace: 'ord-net', feeVoutIdx: 3 });
+    expect(extractSalePriceSats(tx, oldMatch!, event.old_owner)).toBe(event.payoutSats);
+  });
+
+  it('leaves the confirmed listing escrow creation as a movement', () => {
+    const event = singleListings.listing;
+    expect(detectOrdNetSettlement(singleTxs[event.txid], event)).toBeNull();
+  });
+
+  it.each([
+    'no service signature',
+    'unrelated script',
+    'seller recovery',
+    'wrong payout commitment',
+    'missing prevouts',
+    'misaligned sats',
+    'wrong destination',
+    'marker as destination',
+    'anchor as destination',
+    'redirected fee mismatch',
+    'missing anchor',
+    'nonfinite payment',
+  ])('rejects a lookalike with %s', change => {
+    const event = { ...singleListings.sales[0] };
+    const tx = structuredClone(singleTxs[event.txid]);
+    const w = tx.vin[2].txinwitness!;
+    if (change === 'no service signature') w[0] = '';
+    if (change === 'unrelated script') w[2] = w[2].replace(/ba529c$/, 'ba519c');
+    if (change === 'seller recovery') tx.vin[2].txinwitness = [w[0]];
+    if (change === 'wrong payout commitment') w[1] = w[1].replace(/83$/, '01');
+    if (change === 'missing prevouts') delete tx.vin[0].prevout;
+    if (change === 'misaligned sats') tx.vin[0].prevout!.value! += 0.00000001;
+    if (change === 'wrong destination') event.new_owner = 'different-address';
+    if (change === 'marker as destination') {
+      event.new_satpoint = `${event.txid}:0`;
+      event.new_owner = tx.vout[0].scriptPubKey!.address!;
+    }
+    if (change === 'anchor as destination') {
+      event.new_satpoint = `${event.txid}:5`;
+      event.new_owner = tx.vout[5].scriptPubKey!.address!;
+    }
+    if (change === 'redirected fee mismatch')
+      tx.vout[3].scriptPubKey!.address = 'different-address';
+    if (change === 'missing anchor') tx.vout[6].scriptPubKey!.address = 'different-address';
+    if (change === 'nonfinite payment') tx.vout[2].value = NaN;
+    expect(detectOrdNetSettlement(tx, event)).toBeNull();
+  });
+
+  it.each([3, 4])(
+    'keeps the signed sale with unknown gross price when fee output %i changes',
+    i => {
+      const event = singleListings.sales[0];
+      const tx = structuredClone(singleTxs[event.txid]);
+      tx.vout[i].value! += 0.0001;
+      expect(detectOrdNetSettlement(tx, event)).toMatchObject({
+        shape: 'single-listing-omb-fees',
+        priceSats: null,
+      });
+    }
+  );
+
+  it('allows no change and one-sat fee rounding for the same signed layout', () => {
+    const event = singleListings.sales[0];
+    const tx = structuredClone(singleTxs[event.txid]);
+    tx.vout.pop();
+    tx.vout[2].value! += 0.00000001;
+    expect(detectOrdNetSettlement(tx, event)?.priceSats).toBe(event.priceSats + 1);
   });
 });

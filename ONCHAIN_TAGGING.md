@@ -207,7 +207,7 @@ Promoted on shape + time-concentration + mutual-exclusion evidence rather than d
 
 ### 2.11 ord.net marketplace fingerprint (on-chain)
 
-The original fee-address rule below remains the fallback for legacy settlements. Modern offer acceptance and bulk listing settlements use the additional executed-script rules in §2.11.1. They are not cooperative-only.
+The original fee-address rule below remains the fallback for legacy settlements. Modern offer acceptance and listing settlements use the executed-script rules in §2.11.1–2.11.2.
 
 **Status: promoted to chain-fingerprint 2026-05-05.** Live tagger at `src/lib/ordNetFingerprintTick.ts`, sibling to the Magisat / Magic Eden ticks. Wired into the 5-min `auto` poll between `magic-eden-fp` and `satflow`.
 
@@ -252,6 +252,16 @@ Evidence covers five inscription sales in two independent bulk transactions: `c5
 **Counterexamples and regression checks:** confirmed transfer `42f328df…`, loan `973fe9df…`, and delivery leg `0e039849…`; mutated service keys, missing signatures, changed metadata, wrong preimage/buyer/funding, missing payment, mismatched inscription destinations, bad control blocks, unsafe integers, and ambiguous FIFO ranges. Unit tests exercise every fixture. SQLite-backed live-tick and actual CLI tests verify idempotency, aggregates, RPC-failure retry, split-tick bulk arrival, and historical notification suppression.
 
 **Repair:** run `scripts/backfill-ord-net-fingerprint.js --settlements-only --dry-run --verbose` before applying `--settlements-only`. The script and its shared `lib/ord-net-settlement.js` must be staged together. It only upgrades existing untagged transfers or tags existing untagged sales; it never inserts new events, rewinds live cursors, or enqueues historical notifications. RPC failures produce a nonzero exit status. A schema migration is not required.
+
+### 2.11.2 Single OMB listing settlement with both fees redirected (2026-12-08)
+
+The verified layout keeps the 639-sat ORD.NET marker at output 0 and pays both fees at outputs 3 and 4 to `bc1qsp6rdyn5w2s2sme8uj67h4d7dfd2zryx37ygd0`. Input 2 spends the escrow using the pinned ORD.NET listing leaf with the service's DEFAULT signature and the seller's SINGLE|ANYONECANPAY signature. That seller signature commits to payout output 2. Two ORD.NET shared-anchor inputs fund the marker, so the full inscription postage from input 2 reaches buyer output 1 in FIFO order. Outputs 5 and 6 regenerate 330 sats each at the same anchor address. The event must point to the verified buyer output. Its original owner may be the pre-escrow seller, and the signed payout can use a separate payment wallet.
+
+**Price:** signed payout plus the fee at output 4 minus the postage. Record that gross amount when output 4 matches 1% and output 3 plus the 660 sats used to regenerate the anchors matches 1.5%, allowing whole-sat rounding. A verified sale with an unfamiliar fee split or multiple tracked inscriptions in the same transaction can have a null gross price.
+
+**Evidence:** five confirmed Dec. 8 fills. Fixtures contain node-equivalent data from the confirmed [Bitcoin transactions](https://mempool.space/tx/9c116d48e630ed45247a1ae3caa4bbf30bed22cb8daf7bd7b7f7f4025f9b63ed), exact [gallery rows](https://ordinalmaxibiz.wiki/api/activity?ids=83677,83624,83623,83620,83597), and prices cross-checked with [ORD.NET](https://ord.net/collection/omb/sales). The [escrow creation](https://mempool.space/tx/ca32ec506728a70295a1ab50d65654965006ef4eb0653748c18998059bb5146d) is a negative fixture. The [Dec. 7 sale](https://mempool.space/tx/b62a30c9ea977825f58faf464022859a07ce8d42e9ae3a1cfa44b20095a3ac4a) exercises the legacy fallback. Each of the two fills for #83296810 has its own transaction and price.
+
+**Rollout:** the first tick with an existing numeric live cursor freezes that cursor as the repair ceiling. It scans up to 50 unclassified OMB transfers per tick dated Dec. 7 at midnight Central or later. The repair upgrades only this new signed settlement shape, retries missed RPCs, and drops stale transfer queue entries for rows it corrects. The numeric prefix of the saved cursor still records the independent live watermark. Check `poll/ord-net-fp` logs for `repaired`, `rpc_failures`, and `repair_pending`. `scripts/backfill-ord-net-fingerprint.js --single-listings-only --since=1796623200 --dry-run --verbose` is available for an audit or targeted manual repair.
 
 ## 3. Tagging rules currently active
 

@@ -1,11 +1,13 @@
 // Shared by the live tick and historical repair. Chain fixtures and extraction
-// rules: ONCHAIN_TAGGING.md §2.11.1. Never infer a sale from the royalty address.
+// rules: ONCHAIN_TAGGING.md §2.11.1–2.11.2.
 const { createHash } = require('node:crypto');
 
 const SERVICE_KEY = 'd2dc3222298e2a5f4e1c7d702fae2bcf7821cc0a095a478b95c62195b0df7398';
 const OFFER_SIGNER_1 = '8efe604eb9dfa01d33404656dafa2aefea83660f01fa04ae0686a6110957b86f';
 const OFFER_SIGNER_2 = '3e4cb29671c3b25fa0b23d902cd46102d1c158420e8e00daac552d23b013a7d7';
 const FEE_ADDRESS = 'bc1pgkfga880836f5kp3m9vvya4m0whva80ddm58r7fyltzp9q8t08rs0rdnet';
+const OMB_FEE_ADDRESS = 'bc1qsp6rdyn5w2s2sme8uj67h4d7dfd2zryx37ygd0';
+const ANCHOR_ADDRESS = 'bc1q0h8mujmkue3yvfwdg5dhqvgcpmmse050anch0r';
 const HEX32 = '[0-9a-f]{64}';
 // OP_FALSE OP_IF "ordnet-offer/v2" <price LE64> <expiry LE64>
 // <buyer script> <commitments> OP_ENDIF, followed by the executed acceptance
@@ -32,7 +34,8 @@ function sats(btc) {
  * @typedef {import('../../src/lib/marketplaceFingerprint').FingerprintTx} Tx
  * @typedef {{ txid: string, new_satpoint: string | null,
  *   old_owner: string | null, new_owner: string | null }} Event
- * @typedef {{ shape: 'offer-v2' | 'bulk-listing-acp', priceSats: number | null,
+ * @typedef {{ shape: 'offer-v2' | 'bulk-listing-acp' | 'single-listing-omb-fees',
+ *   priceSats: number | null,
  *   inputIndex: number, outputIndex: number }} Settlement
  */
 
@@ -114,7 +117,7 @@ function detectOrdNetSettlement(tx, event) {
       ? [i]
       : [];
   });
-  if (listingInputs.length < 2) return null;
+  if (listingInputs.length === 0) return null;
   const inputValues = tx.vin.map(v => sats(v.prevout?.value));
   const outputValues = tx.vout.slice(0, outputIndex).map(v => sats(v.value));
   if (inputValues.some(v => v == null) || outputValues.some(v => v == null)) return null;
@@ -123,13 +126,63 @@ function detectOrdNetSettlement(tx, event) {
   for (let i = 0; i < inputValues.length; i++) {
     const value = inputValues[i];
     if (inputStart === start && value === postage && listingInputs.includes(i)) {
-      // A signed payout proves a sale, but doesn't prove the gross price
-      // before platform fees. Null is deliberate: don't invent per-item BTC.
+      if (listingInputs.length === 1) {
+        return matchSingleListing(tx, i, outputIndex, postage);
+      }
+      // The bulk payout doesn't establish gross price before platform fees.
       return { shape: 'bulk-listing-acp', priceSats: null, inputIndex: i, outputIndex };
     }
     inputStart += BigInt(value ?? 0);
   }
   return null;
+}
+
+/** @param {Tx} tx @param {number} inputIndex @param {number} outputIndex
+ * @param {number} postage @returns {Settlement | null} */
+function matchSingleListing(tx, inputIndex, outputIndex, postage) {
+  // The verified OMB template delivers the inscription through output 1.
+  // Output 2 is the seller's signed payout, including the escrow postage.
+  if (inputIndex !== 2 || outputIndex !== 1 || ![7, 8].includes(tx.vout.length)) return null;
+  const [marker, destination, payout, buyerFee, sellerFee, firstAnchor, secondAnchor] = tx.vout;
+  const payoutAddress = payout.scriptPubKey?.address;
+  if (
+    marker.scriptPubKey?.address !== FEE_ADDRESS ||
+    sats(marker.value) !== 639 ||
+    tx.vin[0].prevout?.scriptPubKey?.address !== ANCHOR_ADDRESS ||
+    tx.vin[1].prevout?.scriptPubKey?.address !== ANCHOR_ADDRESS ||
+    buyerFee.scriptPubKey?.address !== OMB_FEE_ADDRESS ||
+    sellerFee.scriptPubKey?.address !== OMB_FEE_ADDRESS ||
+    firstAnchor.scriptPubKey?.address !== ANCHOR_ADDRESS ||
+    secondAnchor.scriptPubKey?.address !== ANCHOR_ADDRESS ||
+    sats(firstAnchor.value) !== 330 ||
+    sats(secondAnchor.value) !== 330 ||
+    !payoutAddress ||
+    [destination.scriptPubKey?.address, FEE_ADDRESS, OMB_FEE_ADDRESS, ANCHOR_ADDRESS].includes(
+      payoutAddress
+    )
+  )
+    return null;
+
+  const paid = sats(payout.value);
+  const sellerFeeSats = sats(sellerFee.value);
+  const buyerFeeSats = sats(buyerFee.value);
+  if (paid == null || !sellerFeeSats || !buyerFeeSats) return null;
+  const gross = paid + sellerFeeSats - postage;
+  if (!Number.isSafeInteger(gross) || gross < 50_000) return null;
+  // Verify the fee split in whole sats. The two 330-sat anchors are funded
+  // from the taker fee. If the split changes, the signed payout and
+  // delivery still establish a sale without establishing its gross price.
+  const priceSats =
+    matchesFee(sellerFeeSats, gross, 100) && matchesFee(buyerFeeSats + 660, gross, 150)
+      ? gross
+      : null;
+  return { shape: 'single-listing-omb-fees', priceSats, inputIndex, outputIndex };
+}
+
+/** @param {number} fee @param {number} gross @param {number} basisPoints */
+function matchesFee(fee, gross, basisPoints) {
+  const numerator = BigInt(gross) * BigInt(basisPoints);
+  return BigInt(fee) === numerator / 10_000n || BigInt(fee) === (numerator + 9_999n) / 10_000n;
 }
 
 module.exports = { detectOrdNetSettlement };

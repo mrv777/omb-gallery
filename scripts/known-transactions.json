@@ -1065,6 +1065,82 @@
       "tags": ["sale", "ord-net", "fingerprint-tp", "cooperative"]
     },
     {
+      "txid": "307f36d46495a890162f4eeada5e59a51fed385d518f456f3d2cbe06068bea7a",
+      "inscription_number": 83296810,
+      "expected_type": "sold",
+      "marketplace": "ord-net",
+      "sale_price_sats": 1940000,
+      "description": "Confirmed Dec. 8 single listing for gallery event 83597. ORD.NET signed payout and redirected OMB fees establish the gross price. ONCHAIN_TAGGING.md §2.11.2.",
+      "tags": [
+        "sale",
+        "ord-net",
+        "single-listing-omb-fees"
+      ]
+    },
+    {
+      "txid": "35c4f4ba519fb818021487dcc5ddb6907f76c96ee64cb135ef69d7b92e138dc4",
+      "inscription_number": 83310222,
+      "expected_type": "sold",
+      "marketplace": "ord-net",
+      "sale_price_sats": 2200000,
+      "description": "Confirmed Dec. 8 single listing for gallery event 83620. ORD.NET signed payout and redirected OMB fees establish the gross price. ONCHAIN_TAGGING.md §2.11.2.",
+      "tags": [
+        "sale",
+        "ord-net",
+        "single-listing-omb-fees"
+      ]
+    },
+    {
+      "txid": "a81fcc11cfe546890c91ade5a4ff7d826ebb0a012e63fb422510a8f730938d2f",
+      "inscription_number": 60583438,
+      "expected_type": "sold",
+      "marketplace": "ord-net",
+      "sale_price_sats": 2500000,
+      "description": "Confirmed Dec. 8 single listing for gallery event 83623. ORD.NET signed payout and redirected OMB fees establish the gross price. ONCHAIN_TAGGING.md §2.11.2.",
+      "tags": [
+        "sale",
+        "ord-net",
+        "single-listing-omb-fees"
+      ]
+    },
+    {
+      "txid": "bf4a94ab565beb8599f21ffb5d44c898d1dc3bc764a98245c017b67f708a48ad",
+      "inscription_number": 83296810,
+      "expected_type": "sold",
+      "marketplace": "ord-net",
+      "sale_price_sats": 2099000,
+      "description": "Confirmed Dec. 8 single listing for gallery event 83624. ORD.NET signed payout and redirected OMB fees establish the gross price. ONCHAIN_TAGGING.md §2.11.2.",
+      "tags": [
+        "sale",
+        "ord-net",
+        "single-listing-omb-fees"
+      ]
+    },
+    {
+      "txid": "9c116d48e630ed45247a1ae3caa4bbf30bed22cb8daf7bd7b7f7f4025f9b63ed",
+      "inscription_number": 60566775,
+      "expected_type": "sold",
+      "marketplace": "ord-net",
+      "sale_price_sats": 2690000,
+      "description": "Confirmed Dec. 8 single listing for gallery event 83677. ORD.NET signed payout and redirected OMB fees establish the gross price. ONCHAIN_TAGGING.md §2.11.2.",
+      "tags": [
+        "sale",
+        "ord-net",
+        "single-listing-omb-fees"
+      ]
+    },
+    {
+      "txid": "ca32ec506728a70295a1ab50d65654965006ef4eb0653748c18998059bb5146d",
+      "inscription_number": 60566775,
+      "expected_type": "transferred",
+      "description": "ORD.NET listing escrow creation without a signed settlement or seller payout. Negative fixture for ONCHAIN_TAGGING.md §2.11.2.",
+      "tags": [
+        "transfer",
+        "ord-net",
+        "fingerprint-tn"
+      ]
+    },
+    {
       "txid": "20e1241db498747eade02fe21709dd6b234335b6fa7cad00e0a2c26b9f33c476",
       "inscription_number": 60570592,
       "expected_type": "sold",
