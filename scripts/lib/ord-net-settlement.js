@@ -1,5 +1,5 @@
 // Shared by the live tick and historical repair. Chain fixtures and extraction
-// rules: ONCHAIN_TAGGING.md §2.11.1–2.11.2.
+// rules: ONCHAIN_TAGGING.md §2.11.1–2.11.3.
 const { createHash } = require('node:crypto');
 
 const SERVICE_KEY = 'd2dc3222298e2a5f4e1c7d702fae2bcf7821cc0a095a478b95c62195b0df7398';
@@ -20,7 +20,13 @@ const OFFER_LEAF = new RegExp(
     `20${OFFER_SIGNER_1}ad20${OFFER_SIGNER_2}ac$`
 );
 const LISTING_LEAF = new RegExp(`^20(${HEX32})ac20${SERVICE_KEY}ba529c$`);
+const AUCTION_SERVICE_KEY = '97a3c0297696b1dd2f40262b975024f866a5b41aeb5babaa25d247001f685e0a';
+const AUCTION_LEAF = new RegExp(`^20(${HEX32})ac20${AUCTION_SERVICE_KEY}ba529c$`);
+const AUCTION_CONTROL = new RegExp(
+  `^c[01]2b9cefda4c09537a20a8c0208983f1547b9202cd0149b687ba741e0d9972fb47${HEX32}$`
+);
 const SIG_DEFAULT = /^[0-9a-f]{128}$/;
+const SIG_ALL = /^[0-9a-f]{128}01$/;
 const SIG_SINGLE_ACP = /^[0-9a-f]{128}83$/;
 
 /** @param {number | undefined} btc @returns {number | null} */
@@ -34,7 +40,7 @@ function sats(btc) {
  * @typedef {import('../../src/lib/marketplaceFingerprint').FingerprintTx} Tx
  * @typedef {{ txid: string, new_satpoint: string | null,
  *   old_owner: string | null, new_owner: string | null }} Event
- * @typedef {{ shape: 'offer-v2' | 'bulk-listing-acp' | 'single-listing-omb-fees',
+ * @typedef {{ shape: 'offer-v2' | 'bulk-listing-acp' | 'single-listing-omb-fees' | 'auction',
  *   priceSats: number | null,
  *   inputIndex: number, outputIndex: number }} Settlement
  */
@@ -98,6 +104,11 @@ function detectOrdNetSettlement(tx, event) {
     }
   }
 
+  if (tx.vin.length === 4 && tx.vout.length === 4 && outputIndex === 1) {
+    const auction = matchAuction(tx, postage);
+    if (auction) return auction;
+  }
+
   // Modern listing settlements have a seller SINGLE|ANYONECANPAY signature
   // in witness slot 1 (slot 0 is the service's signature). Output N is the
   // committed seller payment for input N. Require the entire postage output
@@ -135,6 +146,60 @@ function detectOrdNetSettlement(tx, event) {
     inputStart += BigInt(value ?? 0);
   }
   return null;
+}
+
+/** @param {Tx} tx @param {number} postage @returns {Settlement | null} */
+function matchAuction(tx, postage) {
+  const [firstAnchor, secondAnchor, escrow, bid] = tx.vin;
+  const [marker, destination, payout, change] = tx.vout;
+  const escrowWitness = escrow.txinwitness ?? escrow.witness ?? [];
+  const bidWitness = bid.txinwitness ?? bid.witness ?? [];
+  const bidder = bidWitness.length === 4 ? AUCTION_LEAF.exec(bidWitness[2]) : null;
+  const bidScript = bid.prevout?.scriptPubKey?.hex;
+  const payoutAddress = payout.scriptPubKey?.address;
+  const paid = sats(payout.value);
+  const changeSats = sats(change.value);
+  const funding = sats(bid.prevout?.value);
+  // The two shared anchors feed the marker. The entire auction escrow then
+  // lands in output 1, paying the participant key from the executed bid leaf.
+  // The seller commits to payout output 2. The service and bid signatures
+  // commit to all outputs, including the buyer destination.
+  if (
+    ![firstAnchor, secondAnchor].every(
+      input =>
+        input.prevout?.scriptPubKey?.address === ANCHOR_ADDRESS && sats(input.prevout.value) === 330
+    ) ||
+    marker.scriptPubKey?.address !== FEE_ADDRESS ||
+    sats(marker.value) !== 660 ||
+    sats(escrow.prevout?.value) !== postage ||
+    escrowWitness.length !== 4 ||
+    !AUCTION_LEAF.test(escrowWitness[2]) ||
+    !AUCTION_CONTROL.test(escrowWitness[3]) ||
+    !SIG_DEFAULT.test(escrowWitness[0]) ||
+    !SIG_SINGLE_ACP.test(escrowWitness[1]) ||
+    !bidder ||
+    !AUCTION_CONTROL.test(bidWitness[3]) ||
+    !bidWitness.slice(0, 2).every(sig => SIG_ALL.test(sig)) ||
+    destination.scriptPubKey?.hex !== `5120${bidder[1]}` ||
+    !bidScript ||
+    change.scriptPubKey?.hex !== bidScript ||
+    !payoutAddress ||
+    [
+      FEE_ADDRESS,
+      ANCHOR_ADDRESS,
+      destination.scriptPubKey?.address,
+      bid.prevout?.scriptPubKey?.address,
+    ].includes(payoutAddress) ||
+    paid == null ||
+    paid - postage < 50_000 ||
+    changeSats == null ||
+    changeSats <= 0 ||
+    funding == null ||
+    funding - paid < changeSats
+  )
+    return null;
+
+  return { shape: 'auction', priceSats: paid - postage, inputIndex: 2, outputIndex: 1 };
 }
 
 /** @param {Tx} tx @param {number} inputIndex @param {number} outputIndex

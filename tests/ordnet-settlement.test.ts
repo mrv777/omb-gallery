@@ -7,11 +7,52 @@ import {
 } from '../src/lib/marketplaceFingerprint';
 import fixtures from './chain-fixtures/ordnet-settlements.json';
 import singleListings from './chain-fixtures/ordnet-single-listings.json';
+import auction from './chain-fixtures/ordnet-auction.json';
 
 const txs: Record<string, FingerprintTx> = fixtures.txs;
 const singleTxs: Record<string, FingerprintTx> = singleListings.txs;
 const offer = fixtures.offers[0];
 const bulk = fixtures.bulk[0];
+
+describe('ord.net auction settlements', () => {
+  it('extracts the published auction price from the confirmed seller payout', () => {
+    expect(detectOrdNetSettlement(auction.tx, auction.event)).toEqual({
+      shape: 'auction',
+      priceSats: auction.event.priceSats,
+      inputIndex: 2,
+      outputIndex: 1,
+    });
+  });
+
+  it.each([
+    'unrelated escrow leaf',
+    'unrelated bid leaf',
+    'wrong seller commitment',
+    'bid without a full output commitment',
+    'wrong buyer script',
+    'wrong buyer change script',
+    'wrong anchor value',
+    'wrong postage',
+    'missing payout',
+  ])('rejects a lookalike with %s', change => {
+    const tx: FingerprintTx = structuredClone(auction.tx);
+    if (change === 'unrelated escrow leaf') tx.vin[2].txinwitness![2] += '51';
+    if (change === 'unrelated bid leaf') tx.vin[3].txinwitness![2] += '51';
+    if (change === 'wrong seller commitment') {
+      tx.vin[2].txinwitness![1] = tx.vin[2].txinwitness![1].replace(/83$/, '82');
+    }
+    if (change === 'bid without a full output commitment') {
+      tx.vin[3].txinwitness![0] = tx.vin[3].txinwitness![0].replace(/01$/, '83');
+    }
+    if (change === 'wrong buyer script') tx.vout[1].scriptPubKey!.hex = '5120' + '00'.repeat(32);
+    if (change === 'wrong buyer change script')
+      tx.vout[3].scriptPubKey!.hex = '5120' + '00'.repeat(32);
+    if (change === 'wrong anchor value') tx.vin[0].prevout!.value = 0.00000331;
+    if (change === 'wrong postage') tx.vin[2].prevout!.value = 0.00000331;
+    if (change === 'missing payout') tx.vout[2].value = 0.0000033;
+    expect(detectOrdNetSettlement(tx, auction.event)).toBeNull();
+  });
+});
 
 describe('ord.net executed settlement fingerprints', () => {
   it.each(fixtures.offers)('extracts gross offer price for #$inscription_number', event => {

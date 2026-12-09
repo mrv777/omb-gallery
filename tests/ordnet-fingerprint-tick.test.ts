@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import fixtures from './chain-fixtures/ordnet-settlements.json';
 import singleListings from './chain-fixtures/ordnet-single-listings.json';
+import auction from './chain-fixtures/ordnet-auction.json';
 import type { FingerprintTx } from '../src/lib/marketplaceFingerprint';
 
 const rpc = vi.hoisted(() => ({ get: vi.fn() }));
@@ -12,7 +13,11 @@ vi.mock('../src/lib/bitcoind', () => ({
   bitcoindConfigured: () => true,
   getRawTransaction: rpc.get,
 }));
-const txs: Record<string, FingerprintTx> = { ...fixtures.txs, ...singleListings.txs };
+const txs: Record<string, FingerprintTx> = {
+  ...fixtures.txs,
+  ...singleListings.txs,
+  [auction.event.txid]: auction.tx,
+};
 let dbModule: typeof import('../src/lib/db');
 let tick: typeof import('../src/lib/ordNetFingerprintTick').runOrdNetFingerprintTick;
 const dir = mkdtempSync(path.join(tmpdir(), 'ordnet-tick-'));
@@ -76,13 +81,49 @@ function cursor() {
     .prepare("SELECT last_cursor FROM poll_state WHERE stream='ord_net_fp'")
     .pluck()
     .get() as string;
+  const repair = JSON.parse(saved.slice(saved.indexOf(':') + 1)) as {
+    version: number;
+    after: number;
+    through: number;
+  };
+  expect(repair.version).toBe(2);
   return {
     live: Number.parseInt(saved, 10),
-    repair: JSON.parse(saved.slice(saved.indexOf(':') + 1)),
+    repair: repair.after < repair.through ? { after: repair.after, through: repair.through } : null,
   };
 }
 
 describe('ord.net live upgrades', () => {
+  it.each([false, true])('records the auction once with historical=%s', async historical => {
+    const db = dbModule.getDb();
+    const id = seed(auction.event);
+    if (historical) {
+      db.prepare("UPDATE poll_state SET last_cursor=? WHERE stream='ord_net_fp'").run(`${id}:null`);
+      dbModule.getStmts().enqueueNotify.run(id);
+    }
+
+    expect(await tick({ live: true })).toMatchObject({
+      upgraded: historical ? 0 : 1,
+      repaired: historical ? 1 : 0,
+    });
+    expect(eventRow(id)).toMatchObject({
+      event_type: 'sold',
+      sale_price_sats: auction.event.priceSats,
+      marketplace: 'ord-net',
+    });
+    expect(JSON.parse(eventRow(id).raw_json).ord_net_fp).toMatchObject({
+      shape: 'auction',
+      detector_version: 4,
+    });
+    expect(pending()).toEqual(historical ? [] : [{ event_id: id }]);
+    expect(cursor()).toEqual({ live: id, repair: null });
+    expect(await tick({ live: true })).toMatchObject({
+      upgraded: 0,
+      repaired: 0,
+      repair_scanned: 0,
+    });
+  });
+
   it('upgrades both reported offers once, preserves ord evidence, and enqueues sales', async () => {
     const ids = fixtures.offers.slice(0, 2).map(seed);
     expect(await tick({ live: true })).toMatchObject({ upgraded: 2, rpc_failures: 0 });

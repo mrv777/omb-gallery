@@ -6,12 +6,17 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import fixtures from './chain-fixtures/ordnet-settlements.json';
 import singleListings from './chain-fixtures/ordnet-single-listings.json';
+import auction from './chain-fixtures/ordnet-auction.json';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'ordnet-repair-'));
 const dbPath = path.join(dir, 'test.db');
 const rpcMockPath = path.join(dir, 'rpc-mock.mjs');
 let failRpc = false;
-const txs: Record<string, unknown> = { ...fixtures.txs, ...singleListings.txs };
+const txs: Record<string, unknown> = {
+  ...fixtures.txs,
+  ...singleListings.txs,
+  [auction.event.txid]: auction.tx,
+};
 
 beforeAll(() => {
   // Exercise the actual CLI in a child process without opening a listening port.
@@ -79,7 +84,12 @@ it('dry-runs, repairs, and reruns idempotently without changing the notification
     event_type TEXT,marketplace TEXT,sale_price_sats INTEGER,old_owner TEXT,new_owner TEXT,
     new_satpoint TEXT,txid TEXT,block_timestamp INTEGER,raw_json TEXT);
     CREATE TABLE notify_pending(event_id INTEGER PRIMARY KEY); INSERT INTO notify_pending VALUES (12345);`);
-  const events = [fixtures.offers[0], fixtures.offers[1], ...fixtures.bulk.slice(0, 2)];
+  const events = [
+    fixtures.offers[0],
+    fixtures.offers[1],
+    ...fixtures.bulk.slice(0, 2),
+    auction.event,
+  ];
   events.forEach((event, i) => {
     db.prepare('INSERT INTO inscriptions(inscription_number) VALUES (?)').run(
       event.inscription_number
@@ -92,23 +102,24 @@ it('dry-runs, repairs, and reruns idempotently without changing the notification
   const before = db.prepare('SELECT * FROM events').all();
   const dry = await run('--dry-run');
   expect(dry.code, dry.output).toBe(0);
-  expect(dry.output).toContain('upgraded=4');
+  expect(dry.output).toContain('upgraded=5');
   expect(db.prepare('SELECT * FROM events').all()).toEqual(before);
 
   failRpc = true;
   const failure = await run('--dry-run');
   expect(failure.code).toBe(1);
-  expect(failure.output).toContain('rpcFails=4');
+  expect(failure.output).toContain('rpcFails=5');
   failRpc = false;
 
   const applied = await run();
   expect(applied.code, applied.output).toBe(0);
-  expect(applied.output).toContain('upgraded=4');
+  expect(applied.output).toContain('upgraded=5');
   expect(db.prepare('SELECT event_type,sale_price_sats FROM events ORDER BY id').all()).toEqual([
     { event_type: 'sold', sale_price_sats: 1_810_000 },
     { event_type: 'sold', sale_price_sats: 1_805_000 },
     { event_type: 'sold', sale_price_sats: null },
     { event_type: 'sold', sale_price_sats: null },
+    { event_type: 'sold', sale_price_sats: 969_000 },
   ]);
   expect(
     db
@@ -116,7 +127,7 @@ it('dry-runs, repairs, and reruns idempotently without changing the notification
         'SELECT SUM(transfer_count) AS transfers,SUM(sale_count) AS sales,SUM(total_volume_sats) AS volume FROM inscriptions'
       )
       .get()
-  ).toEqual({ transfers: 0, sales: 4, volume: 3_615_000 });
+  ).toEqual({ transfers: 0, sales: 5, volume: 4_584_000 });
   expect(db.prepare('SELECT * FROM notify_pending').all()).toEqual([{ event_id: 12345 }]);
   const after = db.prepare('SELECT * FROM events').all();
   const repeated = await run();

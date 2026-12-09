@@ -276,6 +276,7 @@ async function main() {
       }
       const settlement = detectOrdNetSettlement(tx, ev);
       const singleListing = settlement?.shape === 'single-listing-omb-fees';
+      const auction = settlement?.shape === 'auction';
       if (ARGS.singleListingsOnly && !singleListing) continue;
       if (ARGS.settlementsOnly && !settlement) continue;
       const match = settlement ?? detectOrdNet(tx);
@@ -283,7 +284,7 @@ async function main() {
       matched++;
       let priceSats = settlement ? settlement.priceSats : extractPriceSats(tx, match);
       const isBulk = ev.is_bulk === 1;
-      if (isBulk && (!settlement || singleListing)) priceSats = null;
+      if (isBulk && (!settlement || singleListing || auction)) priceSats = null;
       // Legacy cooperative shape without payment: refuse to tag. The new
       // executed bulk-listing proof can establish a sale without its gross
       // price. Preserve the original safeguard for legacy matches. We do
@@ -300,7 +301,7 @@ async function main() {
       }
       const meta = JSON.stringify({
         source: 'onchain-ord-net-fp',
-        detector_version: singleListing ? 3 : 2,
+        detector_version: auction ? 4 : singleListing ? 3 : 2,
         shape: match.shape,
         fee_vout_idx: match.feeVoutIdx,
         extracted_price_sats: priceSats,

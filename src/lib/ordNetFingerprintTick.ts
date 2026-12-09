@@ -9,14 +9,16 @@ import { detectOrdNetSettlement } from '../../scripts/lib/ord-net-settlement';
 const PER_TICK_LIMIT = 200;
 const REPAIR_PER_TICK_LIMIT = 50;
 const RPC_CONCURRENCY = 8;
-// Start before the last verified sale with the old fee layout on Dec. 7.
-const REPAIR_SINCE = Date.parse('2026-12-07T00:00:00-06:00') / 1000;
+// Start before the earliest confirmed missed auction in this rollout.
+const REPAIR_SINCE = Date.parse('2026-12-03T00:00:00-06:00') / 1000;
+const REPAIR_VERSION = 2;
 
 const STREAM = 'ord_net_fp';
 const COLLECTION = 'omb';
 const SPLIT_FEE_SHAPE = 'single-listing-omb-fees';
+const AUCTION_SHAPE = 'auction';
 
-type Cursor = { live: number; repair: { after: number; through: number } | null };
+type RepairCursor = { version: number; after: number; through: number };
 
 type Candidate = {
   id: number;
@@ -91,21 +93,18 @@ export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise
     m: number;
   };
   const previous = stateRow.last_cursor;
-  let cursor: Cursor;
-  if (previous == null) {
-    cursor = { live: maxId, repair: null };
-  } else {
-    // Preserve the leading numeric ID so the previous release's parseInt
-    // still reads the live cursor if this deployment needs to roll back.
-    const separator = previous.indexOf(':');
-    const live = Number.parseInt(previous, 10);
-    if (!Number.isSafeInteger(live) || live < 0) throw new Error('invalid ord.net poll cursor');
-    cursor = {
-      live,
-      repair:
-        separator === -1 ? { after: 0, through: live } : JSON.parse(previous.slice(separator + 1)),
-    };
+  // Keep the live ID prefix and repair bounds readable by earlier releases.
+  const liveCursor = previous == null ? maxId : Number.parseInt(previous, 10);
+  if (!Number.isSafeInteger(liveCursor) || liveCursor < 0) {
+    throw new Error('invalid ord.net poll cursor');
   }
+  const separator = previous?.indexOf(':') ?? -1;
+  const savedRepair: RepairCursor | null =
+    previous != null && separator !== -1 ? JSON.parse(previous.slice(separator + 1)) : null;
+  const repair =
+    savedRepair?.version === REPAIR_VERSION
+      ? savedRepair
+      : { version: REPAIR_VERSION, after: previous == null ? liveCursor : 0, through: liveCursor };
 
   const selectLive = db.prepare(
     `SELECT id, txid, old_owner, new_owner, new_satpoint, inscription_number
@@ -113,26 +112,26 @@ export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise
       WHERE id > ? AND id <= ? AND event_type = 'transferred' AND marketplace IS NULL
       ORDER BY id ASC LIMIT ?`
   );
-  const liveThrough = Math.max(maxId, cursor.live);
-  const live = selectLive.all(cursor.live, liveThrough, PER_TICK_LIMIT) as Candidate[];
-  const repair = cursor.repair;
-  const history = repair
-    ? (db
-        .prepare(
-          `SELECT e.id, e.txid, e.old_owner, e.new_owner, e.new_satpoint, e.inscription_number
+  const liveThrough = Math.max(maxId, liveCursor);
+  const live = selectLive.all(liveCursor, liveThrough, PER_TICK_LIMIT) as Candidate[];
+  const history =
+    repair.after < repair.through
+      ? (db
+          .prepare(
+            `SELECT e.id, e.txid, e.old_owner, e.new_owner, e.new_satpoint, e.inscription_number
              FROM events e JOIN inscriptions i USING (inscription_number)
             WHERE e.id > ? AND e.id <= ? AND e.block_timestamp >= ? AND i.collection_slug = ?
               AND e.event_type = 'transferred' AND e.marketplace IS NULL
             ORDER BY e.id ASC LIMIT ?`
-        )
-        .all(
-          repair.after,
-          repair.through,
-          REPAIR_SINCE,
-          COLLECTION,
-          REPAIR_PER_TICK_LIMIT
-        ) as Candidate[])
-    : [];
+          )
+          .all(
+            repair.after,
+            repair.through,
+            REPAIR_SINCE,
+            COLLECTION,
+            REPAIR_PER_TICK_LIMIT
+          ) as Candidate[])
+      : [];
   const candidates = [...live, ...history];
   result.scanned = live.length;
   result.repair_scanned = history.length;
@@ -183,10 +182,12 @@ export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise
       }
       const settlement = detectOrdNetSettlement(tx, cand);
       const isBulk = bulkTxids.has(cand.txid);
-      if (settlement && (!historical || settlement.shape === SPLIT_FEE_SHAPE)) {
+      const repairable =
+        settlement?.shape === SPLIT_FEE_SHAPE || settlement?.shape === AUCTION_SHAPE;
+      if (settlement && (!historical || repairable)) {
         probe.sale = {
           shape: settlement.shape,
-          priceSats: isBulk && settlement.shape === SPLIT_FEE_SHAPE ? null : settlement.priceSats,
+          priceSats: isBulk && repairable ? null : settlement.priceSats,
         };
       } else if (!historical && cand.old_owner && !isBulk) {
         const match = detectMarketplace(tx);
@@ -202,19 +203,18 @@ export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise
   result.matched = probes.filter(probe => probe.sale).length;
   const nextLive = probedThrough(
     probes.slice(0, live.length),
-    cursor.live,
+    liveCursor,
     liveThrough,
     PER_TICK_LIMIT
   );
-  const nextRepair = repair
-    ? probedThrough(probes.slice(live.length), repair.after, repair.through, REPAIR_PER_TICK_LIMIT)
-    : null;
-  const nextCursor: Cursor = {
-    live: nextLive,
-    repair:
-      repair && nextRepair != null && nextRepair < repair.through
-        ? { after: nextRepair, through: repair.through }
-        : null,
+  const nextRepair = {
+    ...repair,
+    after: probedThrough(
+      probes.slice(live.length),
+      repair.after,
+      repair.through,
+      REPAIR_PER_TICK_LIMIT
+    ),
   };
 
   const apply = db.transaction(() => {
@@ -240,7 +240,8 @@ export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise
       annotateRawJson.run(
         JSON.stringify({
           source: 'onchain-ord-net-fp',
-          detector_version: sale.shape === SPLIT_FEE_SHAPE ? 3 : 2,
+          detector_version:
+            sale.shape === AUCTION_SHAPE ? 4 : sale.shape === SPLIT_FEE_SHAPE ? 3 : 2,
           shape: sale.shape,
           extracted_price_sats: sale.priceSats,
           matched_at: Math.floor(Date.now() / 1000),
@@ -276,7 +277,7 @@ export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise
       `UPDATE poll_state SET last_cursor = ?, last_run_at = unixepoch(), last_status = ?,
               last_event_count = ? WHERE stream = ? AND collection_slug = ?`
     ).run(
-      `${nextCursor.live}:${JSON.stringify(nextCursor.repair)}`,
+      `${nextLive}:${JSON.stringify(nextRepair)}`,
       status,
       result.upgraded + result.repaired,
       STREAM,
@@ -287,7 +288,7 @@ export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise
   const applied = apply.immediate();
   result.duration_ms = Date.now() - startedAt;
   if (!applied) return { ...result, skipped: 'concurrent' };
-  result.cursor_advanced = previous == null || nextLive > cursor.live;
+  result.cursor_advanced = previous == null || nextLive > liveCursor;
   if (previous == null) {
     log.warn('poll/ord-net-fp', 'cursor bootstrapped', {
       cursor: nextLive,
@@ -298,7 +299,7 @@ export async function runOrdNetFingerprintTick(opts: { live: boolean }): Promise
     log.info('poll/ord-net-fp', 'tick complete', {
       ...result,
       cursor: nextLive,
-      repair_pending: nextCursor.repair != null,
+      repair_pending: nextRepair.after < nextRepair.through,
     });
   }
   return result;
